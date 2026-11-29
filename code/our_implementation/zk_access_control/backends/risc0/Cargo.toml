@@ -1,0 +1,14 @@
+# RISC Zero backend for the ZK access-control prototype (see ../../DESIGN_NOTES.md).
+# Scaffolded from `cargo risczero new` (risc0-zkvm 3.1); build inside WSL:
+#   CARGO_TARGET_DIR=~/.cache/zkac-risc0-target cargo build --release
+[workspace]
+resolver = "2"
+members = ["core", "host", "methods"]
+
+# Always optimize; building and running the guest takes much longer without optimization.
+[profile.dev]
+opt-level = 3
+
+[profile.release]
+debug = 1
+lto = true

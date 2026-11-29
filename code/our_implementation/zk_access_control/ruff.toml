@@ -1,0 +1,14 @@
+# Same rules as the team's CI config (code/v2_components/ruff.toml)
+line-length = 140
+extend-exclude = [".tools", "backends/circom/node_modules", "backends/circom/build", "backends/risc0/target"]
+
+[lint]
+select = ["E", "F"]
+ignore = [
+    "E401",   # multiple imports on one line
+    "E402",   # import not at top
+    "E501",   # line too long
+    "E701",   # multiple statements on one line (colon)
+    "E702",   # multiple statements on one line (semicolon)
+    "E731",   # lambda assignment
+]
