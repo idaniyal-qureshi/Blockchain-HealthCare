@@ -9,10 +9,13 @@ Three kinds of test:
   * KNOWN ISSUE tests   - marked @expectedFailure. They describe what the paper requires but the code does not do yet.
                           When the issue is fixed, unittest reports "unexpected success": remove the decorator then.
 """
-import unittest
+import contextlib, io, os, tempfile, unittest
+from unittest import mock
 import numpy as np
+import matplotlib
+matplotlib.use("Agg")
 import consensus as C
-from common import CFG
+from common import CFG, RESULTS
 
 
 def serial_loop(arrivals, costs, free_at):
@@ -202,6 +205,194 @@ class TestValidateHook(unittest.TestCase):
         seen = []
         r = c.run_round(validate=lambda leader: seen.append(leader) or True)
         self.assertEqual(seen, [r["leader"]])
+
+
+class TestBFTProtocols(unittest.TestCase):
+    """HotStuff and Tendermint as modelled here (Sec 6.2 baselines; the paper does not describe them, see consensus.py docstring):
+    HotStuff = three leader-collected QCs + decide, signed votes; Tendermint = PBFT's message pattern with signed votes."""
+
+    def test_hotstuff_needs_three_sequential_round_trips(self):
+        for n in (4, 10, 50):
+            lat = mean_latency("HotStuff", n)
+            self.assertGreater(lat, 3 * 2 * CFG["HOP_DELAY_MS"], f"N={n}")               # prepare, pre-commit, commit QCs
+
+    def test_three_phase_bft_needs_three_hops(self):
+        for proto in ("PBFT", "Tendermint"):
+            self.assertGreater(mean_latency(proto, 10), 3 * CFG["HOP_DELAY_MS"], proto)   # pre-prepare/propose, prepare/prevote, commit/precommit
+
+    def test_tendermint_is_pbft_plus_signature_checks(self):
+        """With signature checks set to zero cost, Tendermint and PBFT are the same simulation (same seed -> same latency)."""
+        with mock.patch.dict(CFG, SIG_VERIFY_MS=0.0):
+            for n in (4, 10, 20):
+                self.assertEqual(mean_latency("Tendermint", n, seed=3), mean_latency("PBFT", n, seed=3), f"N={n}")
+
+    def test_signed_votes_cost_time(self):
+        for proto in ("HotStuff", "Tendermint"):
+            signed = mean_latency(proto, 20, seed=4)
+            with mock.patch.dict(CFG, SIG_VERIFY_MS=0.0):
+                self.assertLess(mean_latency(proto, 20, seed=4), signed, proto)
+        with mock.patch.dict(CFG, SIG_VERIFY_MS=0.0):                                     # PBFT uses MACs: no signature cost
+            unsigned_pbft = mean_latency("PBFT", 20, seed=4)
+        self.assertEqual(mean_latency("PBFT", 20, seed=4), unsigned_pbft)
+
+    def test_message_counts_with_crashed_nodes(self):
+        n, k = 20, 5                                                                       # k <= f = 6, so all still commit
+        for proto in ("HotStuff", "PBFT", "Tendermint"):
+            c = C.ConsensusCluster(proto, n, seed=1)
+            c.crash(k)
+            r = c.run_round()
+            self.assertTrue(r["committed"], proto)
+            live_followers = n - 1 - k                                                     # the leader is always a live node
+            expected = (3 * ((n - 1) + live_followers) + (n - 1) if proto == "HotStuff"
+                        else (n - 1) + 2 * (n - 1) * (n - k))                              # only live nodes broadcast votes
+            self.assertEqual(r["msgs"], expected, proto)
+
+    def test_bft_tolerates_f_crashes_but_not_f_plus_1(self):
+        for proto in ("PBFT", "HotStuff", "Tendermint"):
+            for n in (4, 10, 31):
+                f = (n - 1) // 3
+                for k, ok in ((f, True), (f + 1, False)):
+                    c = C.ConsensusCluster(proto, n, seed=k)
+                    c.crash(k)
+                    self.assertEqual(c.run_round()["committed"], ok, f"{proto} N={n} crashed={k}")
+
+    def test_failover_only_applies_to_raft(self):
+        """Sec 6.2: only Raft is run in failover mode; the BFT protocols have no election step in this simulator."""
+        c = C.ConsensusCluster("HotStuff", 10, seed=0, mode="failover")
+        self.assertLess(c.run_round()["latency"], CFG["ELECTION_TIMEOUT_MS"][0])
+
+
+class TestAvailabilityReport(unittest.TestCase):
+    """run_availability() prints the Eq 11 / Lemma 2 boundary cases."""
+
+    def test_boundary_cases(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            C.run_availability()
+        lines = buf.getvalue().splitlines()
+        self.assertEqual(len(lines), 6)
+        expect = [True, False, True, False, True, False]                                  # quorum-1 crashes commit, quorum crashes do not
+        self.assertEqual(["-> committed" in line for line in lines], expect)
+
+
+SMALL_RUN = dict(RAFT_SIZES=[10, 200, 300, 1000], PBFT_SIZES=[4, 10, 20], CONS_ROUNDS=8, PBFT_FULL_SCALE=False)
+
+
+class TestBenchmarkRun(unittest.TestCase):
+    """consensus.run(): aggregation, PBFT extrapolation (Sec 6.2/6.3 "extrapolated"), throughput, RESULTS, figures, Table 3.
+    Runs once on a reduced grid (SMALL_RUN) so it takes seconds; figures go to a temporary folder."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        old = os.getcwd()
+        with mock.patch.dict(CFG, SMALL_RUN), contextlib.redirect_stdout(io.StringIO()):
+            os.chdir(cls.tmp.name)
+            try:
+                cls.out = C.run()
+            finally:
+                os.chdir(old)
+        cls.figs = set(os.listdir(cls.tmp.name))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_every_case_is_simulated(self):
+        cons = self.out["cons"]
+        for label in ("Raft", "Raft (failover)", "Raft (congestion)", "HotStuff", "Tendermint"):
+            self.assertEqual(sorted(cons[cons.protocol == label].nodes.unique()), sorted(set(SMALL_RUN["RAFT_SIZES"]) | {20}), label)
+        self.assertEqual(sorted(cons[cons.protocol == "PBFT"].nodes.unique()), SMALL_RUN["PBFT_SIZES"])   # Sec 5.5: PBFT only to 20
+        self.assertTrue((cons.groupby(["protocol", "nodes"]).size() == SMALL_RUN["CONS_ROUNDS"]).all())     # Table 2: rounds per size
+
+    def test_per_round_tps_is_block_size_over_latency(self):
+        cons = self.out["cons"]
+        np.testing.assert_allclose(cons.tps, CFG["BLOCK_SIZE"] / (cons.latency_ms / 1000))
+
+    def test_aggregates_match_the_rounds(self):
+        cons, cagg = self.out["cons"], self.out["cagg"]
+        for (p, n), grp in cons.groupby(["protocol", "nodes"]):
+            row = cagg[(cagg.protocol == p) & (cagg.nodes == n)].iloc[0]
+            self.assertAlmostEqual(row.lat, grp.latency_ms.mean())
+            self.assertAlmostEqual(row.msgs, grp.messages.mean())
+
+    def test_pbft_extrapolation_is_a_nonnegative_quadratic_through_the_simulated_points(self):
+        cagg = self.out["cagg"]
+        ext = cagg[cagg.protocol == "PBFT (extrapolated)"].sort_values("nodes")
+        sim = cagg[cagg.protocol == "PBFT"].set_index("nodes")
+        self.assertEqual(list(ext.nodes), sorted(SMALL_RUN["RAFT_SIZES"]))
+        self.assertTrue(ext.lat_ci.isna().all())                                          # no CI: not simulated
+        self.assertTrue((np.diff(ext.lat.values) > 0).all())                              # grows with N
+        A = lambda N: np.vstack([np.ones(len(N)), N, np.asarray(N, float) ** 2]).T
+        coef = np.linalg.lstsq(A(sim.index.values), sim.lat.values, rcond=None)[0]
+        if (coef >= 0).all():                                                              # nnls = least squares when unconstrained fit is >= 0
+            np.testing.assert_allclose(ext.lat.values, A(ext.nodes.values) @ coef, rtol=1e-6)
+        # the fit passes close to a simulated point it was fitted on (N = 10 is both simulated and on the extrapolation grid)
+        self.assertAlmostEqual(ext[ext.nodes == 10].lat.iloc[0], sim.loc[10, "lat"], delta=0.15 * sim.loc[10, "lat"])
+
+    def test_pbft_extrapolated_messages_close_to_exact_count(self):
+        """PBFT sends (N-1) + 2N(N-1) messages per block. The non-negative fit cannot represent the -N-1 terms,
+        so at 1000 nodes it is ~2.8% low. Documented approximation, kept under 5%."""
+        cagg = self.out["cagg"]
+        m = cagg[(cagg.protocol == "PBFT (extrapolated)") & (cagg.nodes == 1000)].msgs.iloc[0]
+        exact = 999 + 2 * 1000 * 999
+        self.assertLess(abs(m - exact) / exact, 0.05)
+
+    def test_extrapolated_tps_uses_the_same_formula(self):
+        ext = self.out["cagg"][self.out["cagg"].protocol == "PBFT (extrapolated)"]
+        np.testing.assert_allclose(ext.tps, CFG["BLOCK_SIZE"] / (ext.lat / 1000))
+
+    def test_results_and_lookup(self):
+        g = self.out["g"]
+        self.assertAlmostEqual(RESULTS["raft_1000"], g("Raft", 1000))
+        self.assertAlmostEqual(RESULTS["pbft_1000"], g("PBFT (extrapolated)", 1000))      # 1000-node PBFT is extrapolated, as in the paper
+        self.assertAlmostEqual(RESULTS["raft_tps"], g("Raft", 1000, "tps"))
+        self.assertTrue(np.isnan(g("Raft", 12345)))                                       # unknown size -> NaN, not an error
+        cagg = self.out["cagg"]
+        big = cagg[(cagg.protocol == "Raft") & (cagg.nodes >= 200)]
+        self.assertAlmostEqual(RESULTS["raft_slope"], np.polyfit(big.nodes, big.lat, 1)[0])  # Sec 6.4 slope: Raft, N >= 200
+
+    def test_figures_are_saved(self):
+        for f in ("fig04_consensus_all.png", "fig05_consensus_latency.png", "fig06_raft_scaling.png", "fig12_throughput.png"):
+            self.assertIn(f, self.figs)
+
+    def test_table3_rows_and_reference(self):
+        T3 = self.out["T3"]
+        self.assertEqual(list(T3[T3.nodes == 20].protocol), ["Raft", "HotStuff", "Tendermint", "PBFT"])
+        self.assertEqual(list(T3[T3.nodes == 1000].protocol), ["Raft", "HotStuff", "Tendermint"])
+        self.assertTrue(np.isnan(T3[(T3.nodes == 20) & (T3.protocol == "PBFT")]["p-value vs PBFT"].iloc[0]))   # reference vs itself
+
+    @unittest.expectedFailure
+    def test_throughput_is_total_transactions_over_total_time(self):
+        """KNOWN ISSUE: blocks are committed one after another (ASSUMPTION), so throughput = transactions / total time
+        = BLOCK_SIZE / mean(latency). run() reports mean(BLOCK_SIZE / latency) instead. In normal mode the two agree, but in
+        failover mode the slow election rounds hardly move a mean of per-round speeds: Raft failover TPS is overstated
+        ~1.7x at 1000 nodes and ~5.5x at 100 nodes (measured, 100 rounds)."""
+        cagg = self.out["cagg"]
+        row = cagg[(cagg.protocol == "Raft (failover)") & (cagg.nodes == 200)].iloc[0]
+        self.assertAlmostEqual(row.tps, CFG["BLOCK_SIZE"] / (row.lat / 1000), delta=0.02 * row.tps)
+
+    @unittest.expectedFailure
+    def test_table3_mean_latency_is_the_mean_latency(self):
+        """KNOWN ISSUE: Table 3's mean_latency_ms = 1000 x BLOCK_SIZE / mean(TPS), which is the HARMONIC mean of the latencies.
+        With failover it understates latency (about 33 vs 57 ms at 1000 nodes). Only visible where latency varies a lot."""
+        cons = self.out["cons"]
+        a = cons[(cons.protocol == "Raft (failover)") & (cons.nodes == 1000)]
+        harmonic = 1000 * CFG["BLOCK_SIZE"] / a.tps.mean()
+        self.assertAlmostEqual(harmonic, a.latency_ms.mean(), delta=0.02 * a.latency_ms.mean())
+
+
+class TestCalibration(unittest.TestCase):
+    """Documents the decision on the Raft-speed KNOWN ISSUE below: the gap is the CPU-cost ASSUMPTIONS, not the model.
+    With SEND_COST_MS = 0.04 and PROC_COST_MS = 0.12 the simulator reproduces Sec 6.2 (<115 ms) and Sec 6.4 (~0.1 ms/node).
+    The defaults are NOT changed to these values: tuning constants until the paper's number appears would make the
+    comparison circular, and the paper's own Raft figures disagree (Sec 6.2 <115 ms, Sec 6.11 145 ms, Sec 6.3 <200 ms)."""
+
+    def test_paper_numbers_reachable_with_calibrated_costs(self):
+        with mock.patch.dict(CFG, SEND_COST_MS=0.04, PROC_COST_MS=0.12):
+            lat1000, lat200 = mean_latency("Raft", 1000), mean_latency("Raft", 200)
+        self.assertTrue(80 <= lat1000 <= 120, lat1000)
+        self.assertTrue(0.08 <= (lat1000 - lat200) / 800 <= 0.12)
 
 
 class TestAgainstPaperNumbers(unittest.TestCase):
