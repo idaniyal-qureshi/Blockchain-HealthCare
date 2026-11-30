@@ -19,7 +19,9 @@ blocks committed sequentially · PBFT beyond 20 nodes by a non-negative quadrati
 
 **System / energy:** gateway HMAC key known to validators · alert rule 50-120 bpm · one ledger record per patient per minute ·
 30.2 µJ per crypto op calibrated to one RSA-2048 encryption, other ops scaled by measured CPU time · e_re = one message (16.5 µJ) ·
-baseline retransmits every anomalous reading group · Eq 13 evaluated at 20 nodes and 20% faults.
+baseline retransmits every anomalous reading group · Eq 13 evaluated at 20 nodes and 20% faults · one Eq 13 transaction = that one-minute
+record = 20 reading groups, so n_re = 20 × retransmissions per group (the paper never defines a transaction) · audit events are committed
+in blocks of at most BLOCK_SIZE right after each access decision, so audit blocks can hold fewer than 10 (Table 2's lower bound).
 
 ## Places where the paper contradicts itself (the code follows one reading)
 * Quorum ⌊N/2⌋+1 (Eq 11) vs ⌈N/2⌉+1 (Lemma 2, Table 2) → Eq 11.

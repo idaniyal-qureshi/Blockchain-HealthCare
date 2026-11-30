@@ -57,6 +57,15 @@ def blocks_of(kind):
     return [b for b in Pipeline.get()["chain"].blocks if b.metadata.get("kind") == kind]
 
 
+TAMPER_DEMO = b"tampered"                     # run_pipeline() ends by overwriting one stored record to show verify() catches it
+
+
+def committed_records():
+    """(ciphertext, proof, tx) of every patient record as consensus committed it: the tamper demo's one overwritten
+    ciphertext is left out (exactly one, checked in test_tamper_demo_targets_a_patient_record)."""
+    return [(ct, p, tx) for b in blocks_of("records") for ct, p, tx in zip(b.ciphertexts, b.proofs, b.metadata["tx"]) if ct != TAMPER_DEMO]
+
+
 # ------------------------------------------------------------------ ledger: Eq 12 and integrity
 class TestBlockStructure(unittest.TestCase):
     """Eq 12: B_i = <H(B_i-1), {c_j}, {p_j}, timestamp, metadata>."""
@@ -183,10 +192,11 @@ class TestPipelineConsensus(unittest.TestCase):
     def test_compromised_leader_was_rejected_and_no_tampered_record_committed(self):
         rejected = int(re.search(r"tampered with them: (\d+)", Pipeline.get()["out"]).group(1))
         self.assertGreaterEqual(rejected, 1)
-        for b in blocks_of("records"):
-            for ct, p, tx in zip(b.ciphertexts, b.proofs, b.metadata["tx"]):
-                meta = {k: tx[k] for k in RECORD_META_KEYS}
-                self.assertEqual(tx["tag"], B.tx_tag(ct, p, meta), "a record on the ledger fails its gateway tag")
+        records = committed_records()
+        self.assertEqual(len(records), 40 - 1)                                     # 40 patients, minus the tamper demo's one
+        for ct, p, tx in records:
+            meta = {k: tx[k] for k in RECORD_META_KEYS}
+            self.assertEqual(tx["tag"], B.tx_tag(ct, p, meta), "a record on the ledger fails its gateway tag")
 
     def test_chain_valid_before_tamper_demo_and_invalid_after(self):
         out = Pipeline.get()["out"]
@@ -207,19 +217,34 @@ class TestPipelineRecords(unittest.TestCase):
 
     def test_records_decrypt_to_the_right_pseudonym(self):
         scheme = Pipeline.get()["scheme"]
-        for b in blocks_of("records"):
-            for ct, tx in zip(b.ciphertexts, b.metadata["tx"]):
-                rec = json.loads(scheme.decrypt(ct))
-                self.assertEqual(rec["pid"], tx["pseud"])
-                self.assertEqual(len(rec["hr"]), 20)
+        for ct, _, tx in committed_records():
+            rec = json.loads(scheme.decrypt(ct))
+            self.assertEqual(rec["pid"], tx["pseud"])
+            self.assertEqual(len(rec["hr"]), 20)
+
+    def test_storage_is_measured_before_the_tamper_demo(self):
+        """bytes_per_record must describe the ledger consensus committed, not the one the tamper demo shrank: the reported
+        size must exceed the current (tampered) size by about one full ciphertext minus the 8 demo bytes."""
+        res = Pipeline.get()
+        now = sum(b.nbytes() for b in blocks_of("records"))
+        missing = res["result"]["bytes_per_record"] * 40 - now
+        typical = float(np.median([len(ct) for ct, _, _ in committed_records()]))
+        self.assertAlmostEqual(missing, typical - len(TAMPER_DEMO), delta=0.05 * typical)
+
+    def test_tampered_record_no_longer_decrypts(self):
+        """Besides breaking the hash chain, the demo's overwritten ciphertext is refused by decrypt() instead of returning data
+        (it is too short to hold a nonce and tag, so this checks the length guard, not the AES-GCM tag)."""
+        bad = [ct for b in blocks_of("records") for ct in b.ciphertexts if ct == TAMPER_DEMO]
+        self.assertEqual(len(bad), 1)
+        with self.assertRaises(ValueError):
+            Pipeline.get()["scheme"].decrypt(bad[0])
 
     def test_no_patient_identity_on_the_ledger(self):                             # Sec 4.5, 3.1
         res = Pipeline.get()
         for b in res["chain"].blocks:
             self.assertNotIn("patient-", json.dumps(b.metadata, default=str))
-        for b in blocks_of("records"):
-            for ct in b.ciphertexts:
-                self.assertNotIn(b"patient-", res["scheme"].decrypt(ct))
+        for ct, _, _ in committed_records():
+            self.assertNotIn(b"patient-", res["scheme"].decrypt(ct))
 
     def test_internal_fields_are_not_stored(self):
         for b in blocks_of("records"):
@@ -253,23 +278,51 @@ class TestPipelineAccessAndAudit(unittest.TestCase):
         fired = {e["who"] for e in Pipeline.get()["contracts"].events if e["rule"] == "sensor maintenance"}
         self.assertEqual(fired, expected)
 
-    @unittest.expectedFailure
     def test_access_audit_rule_covers_every_decision(self):
-        """KNOWN ISSUE: the 'access audit' rule ignores policy_allow, so granted policy checks are not flagged."""
+        """Sec 4.3.2 item 3 ("all ... access decisions are logged") and 4.3.3 item 5 ("all ... verifications are appended"):
+        the 'access audit' rule fires once for every token decision AND every policy decision, granted or denied.
+        Was a KNOWN ISSUE (policy_allow was ignored); fixed in blockchain.ACCESS_DECISIONS."""
         decisions = sum(tx["event"] in ("allow", "deny", "policy_allow", "policy_deny") for b in blocks_of("audit") for tx in b.metadata["tx"])
         fired = sum(e["rule"] == "access audit" for e in Pipeline.get()["contracts"].events)
+        self.assertGreater(decisions, 0)
         self.assertEqual(fired, decisions)
 
-    @unittest.expectedFailure
-    def test_blocks_hold_10_to_20_transactions(self):
-        """KNOWN ISSUE (Table 2: 10-20 transactions per block): the consent audit block holds 80."""
+    def test_access_audit_rule_ignores_non_decisions(self):
+        """grant / revoke / policy_define / policy_revoke are logged on-chain but are consent changes, not access decisions."""
+        eng = B.SmartContractEngine()
+        eng.register("access audit", lambda tx: tx.get("event") in B.ACCESS_DECISIONS)
+        events = ["grant", "revoke", "policy_define", "policy_revoke", "allow", "deny", "policy_allow", "policy_deny"]
+        eng.on_commit(B.Block(1, "x", [], [], 0.0, {"tx": [{"event": e, "pseud": e} for e in events]}))
+        self.assertEqual({e["who"] for e in eng.events}, {"allow", "deny", "policy_allow", "policy_deny"})
+
+    def test_blocks_hold_at_most_block_size_transactions(self):
+        """Table 2: 10-20 transactions per block (CFG BLOCK_SIZE = 20). Was a KNOWN ISSUE: the consent audit block held 80.
+        The lower bound of 10 is not enforced for audit blocks: an access decision must be committed before the record is
+        released (Sec 3.2 step 7), so a request's 2-3 audit events cannot wait for 7 more."""
         for b in Pipeline.get()["chain"].blocks[1:]:
-            self.assertLessEqual(len(b.metadata["tx"]), 20, f"block {b.index}")
+            self.assertLessEqual(len(b.metadata["tx"]), CFG["BLOCK_SIZE"], f"block {b.index}")
+
+    def test_no_audit_event_is_lost_when_split_into_blocks(self):
+        """Splitting the consent burst into blocks of 20 must keep every event, in order: 40 patients x (grant + policy_define)."""
+        consent = [tx["event"] for b in blocks_of("audit") for tx in b.metadata["tx"] if tx["event"] in ("grant", "policy_define")]
+        self.assertEqual(len(consent), 2 * 40)
+
+    def test_tamper_demo_targets_a_patient_record(self):
+        """The tamper demo must change a stored patient record (Sec 4.5), not an audit block.
+        Was a KNOWN ISSUE: it edited chain.blocks[1], which is the consent audit block."""
+        tampered = [b for b in Pipeline.get()["chain"].blocks if b.ciphertexts and b.ciphertexts[0] == b"tampered"]
+        self.assertEqual(len(tampered), 1)
+        self.assertEqual(tampered[0].metadata["kind"], "records")
 
     @unittest.expectedFailure
-    def test_tamper_demo_targets_a_patient_record(self):
-        """KNOWN ISSUE: the tamper demo edits chain.blocks[1], which is the consent audit block, not a patient record."""
-        self.assertEqual(Pipeline.get()["chain"].blocks[1].metadata["kind"], "records")
+    def test_every_on_chain_transaction_is_authenticated(self):
+        """KNOWN ISSUE (threat 'Node Compromise', Sec 4.7: a compromised node "attempts to inject tampered data"):
+        audit events are committed with tag=None, and the validators skip the gateway-tag check for untagged transactions.
+        A compromised leader can therefore change or drop audit events (who was allowed / denied) without being detected,
+        although Sec 4.3.2 requires decisions to be "logged immutably". Fix belongs in the HotStuff testbed design (signed audit events)."""
+        for b in Pipeline.get()["chain"].blocks[1:]:
+            for tx in b.metadata["tx"]:
+                self.assertIsNotNone(tx.get("tag"), f"block {b.index} ({b.metadata['kind']}) has an unauthenticated transaction")
 
 
 # ------------------------------------------------------------------ energy (Eq 13) and storage
@@ -294,8 +347,8 @@ class TestEnergyAndStorage(unittest.TestCase):
 
     def test_eq13_matches_hand_calculation(self):
         e_msg, uj_per_ms = CFG["E_MSG_UJ"], CFG["E_CRYPTO_UJ"] / self.rsa_ms
-        base = CFG["E_CRYPTO_UJ"] + 0 + 779 / 20 * e_msg + 0.68 * e_msg
-        prop = uj_per_ms * self.ky_ms + uj_per_ms * self.proof_ms + 38 / 20 * e_msg + 0.07 * e_msg
+        base = CFG["E_CRYPTO_UJ"] + 0 + 779 / 20 * e_msg + 20 * 0.68 * e_msg        # 20 reading groups per transaction
+        prop = uj_per_ms * self.ky_ms + uj_per_ms * self.proof_ms + 38 / 20 * e_msg + 20 * 0.07 * e_msg
         self.assertAlmostEqual(RESULTS["energy"], 100 * (1 - prop / base), places=6)
 
     def test_rsa_encryption_costs_30_2_uj(self):                                     # Sec 4.6 constant
@@ -305,11 +358,22 @@ class TestEnergyAndStorage(unittest.TestCase):
         bpr = self.out["PIPE_OUT"]["bytes_per_record"]
         self.assertAlmostEqual(RESULTS["storage_mb_day"], bpr * CFG["N_PATIENTS"] * 1440 / 1e6)
 
-    @unittest.expectedFailure
     def test_retransmissions_counted_per_transaction(self):
-        """KNOWN ISSUE: one transaction is a one-minute record of 20 reading groups, but the retransmission term uses
-        retransmissions per single group. Per transaction it should be 20 x retx_per_group x e_re."""
+        """Eq 13 is energy per TRANSACTION. One transaction is a one-minute record of 20 reading groups (1 reading / 3 s), so
+        n_re = 20 x retx_per_group. Was a KNOWN ISSUE (used retransmissions of a single group). The paper never defines a
+        transaction (Sec 4.6), so this rests on the ASSUMPTION "one ledger record per patient per minute"."""
+        self.assertEqual(B.GROUPS_PER_TX, 20)
         self.assertAlmostEqual(self.out["energy"].iloc[1]["retransmissions"], 20 * 0.07 * CFG["E_MSG_UJ"])
+        self.assertAlmostEqual(self.out["energy"].iloc[0]["retransmissions"], 20 * 0.68 * CFG["E_MSG_UJ"])
+
+    def test_consensus_energy_is_per_transaction(self):
+        """n_cons = consensus messages per block / transactions per block, x 16.5 uJ per message (Sec 4.6)."""
+        self.assertAlmostEqual(self.out["energy"].iloc[0]["consensus messages"], 779 / CFG["BLOCK_SIZE"] * CFG["E_MSG_UJ"])
+        self.assertAlmostEqual(self.out["energy"].iloc[1]["consensus messages"], 38 / CFG["BLOCK_SIZE"] * CFG["E_MSG_UJ"])
+
+    def test_totals_are_the_sum_of_the_four_terms(self):
+        e = self.out["energy"]
+        np.testing.assert_allclose(e["total_uJ_per_tx"], e[["encryption", "proof generation", "consensus messages", "retransmissions"]].sum(axis=1))
 
 
 if __name__ == "__main__":

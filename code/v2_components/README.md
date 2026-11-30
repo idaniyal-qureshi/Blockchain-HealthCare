@@ -18,6 +18,7 @@ no lattice arithmetic) and the "authorization proof" is a SHA-256 hash commitmen
 | `blockchain.py` | 11-12 | 5. Ledger, end-to-end data flow, threat model, storage, Eq 13 energy, Fig 13 |
 | `report.py` | 13-14 | Paper's reported values vs. this run |
 | `ASSUMPTIONS.md` | 15 | Assumptions and the paper's self-contradictions |
+| `REVIEW_consensus_blockchain.md` | – | Fidelity review of `consensus.py` / `blockchain.py` against Alg 5 and Eqs 11-13, with the test for each finding |
 | `main.py` | – | Runs everything in notebook order |
 
 Each component file has a library part (classes/functions, safe to import) and a `run()` that performs that section's experiments and plots.

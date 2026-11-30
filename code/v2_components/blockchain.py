@@ -47,7 +47,10 @@ class SmartContractEngine:
             for name, pred in self.rules:
                 if pred(tx): self.events.append(dict(rule=name, block=block.index, who=tx.get("pseud")))
 
-GW_KEY = get_random_bytes(32)                                           # ASSUMPTION: gateway key known to the alliance validators
+ACCESS_DECISIONS = ("allow", "deny", "policy_allow", "policy_deny")   # Sec 4.3.2 item 3 / 4.3.3 item 5: every access decision is audited
+GROUPS_PER_TX = 60 // CFG["READ_INTERVAL_S"]                            # ASSUMPTION: 1 transaction = 1 record / patient / minute = 20 groups
+
+GW_KEY = get_random_bytes(32)                                         # ASSUMPTION: gateway key known to the alliance validators
 def tx_tag(ct, p, meta): return hmac.digest(GW_KEY, ct + p + json.dumps(meta, sort_keys=True).encode(), "sha256").hex()
 
 def run_pipeline(n_patients=40, steps=20, n_nodes=7, n_crashed=1, compromised=1, fault_rate=0.2, seed=7):
@@ -57,7 +60,7 @@ def run_pipeline(n_patients=40, steps=20, n_nodes=7, n_crashed=1, compromised=1,
     cluster.compromised = set(prng.choice(np.flatnonzero(cluster.alive), compromised, replace=False).tolist())   # threat A1
     contracts.register("critical-vitals alert", lambda tx: tx.get("alert", False))
     contracts.register("sensor maintenance", lambda tx: tx.get("retx", 0) >= 2 or tx.get("quarantined", 0) > 0)
-    contracts.register("access audit", lambda tx: tx.get("event") in ("allow", "deny", "policy_deny"))
+    contracts.register("access audit", lambda tx: tx.get("event") in ACCESS_DECISIONS)
     stats_ = dict(rejected_tampered=0, rounds=0)
 
     def commit(cts, proofs, txs, kind):
@@ -76,8 +79,10 @@ def run_pipeline(n_patients=40, steps=20, n_nodes=7, n_crashed=1, compromised=1,
         raise RuntimeError("no commit")
 
     audit_buf = []                                                      # audit events are batched into ledger blocks
-    def flush_audit():
-        if audit_buf: commit([], [], [dict(**e, tag=None) for e in audit_buf], "audit"); audit_buf.clear()
+    def flush_audit():                                                  # Table 2: at most BLOCK_SIZE transactions per block
+        for i in range(0, len(audit_buf), CFG["BLOCK_SIZE"]):
+            commit([], [], [dict(**e, tag=None) for e in audit_buf[i:i + CFG["BLOCK_SIZE"]]], "audit")
+        audit_buf.clear()
 
     # 1-2. sensors -> Fig 2 pipeline (one patient is tachycardic so the alert rule fires)
     truth = generate_truth(n_patients, prng); truth[5] = 135.0
@@ -128,11 +133,13 @@ def run_pipeline(n_patients=40, steps=20, n_nodes=7, n_crashed=1, compromised=1,
     leaked = any(dv.pid in json.dumps(b.metadata, default=str) for b in chain.blocks for dv in devices)
     print(f"Audit trail on-chain: {sum(len(b.metadata['tx']) for b in audit_blocks)} events in {len(audit_blocks)} blocks; "
           f"patient identities on the ledger: {'YES' if leaked else 'none'}")
-    good = chain.verify()
-    chain.blocks[1].ciphertexts = [b"tampered"] + chain.blocks[1].ciphertexts[1:]
-    print(f"Chain valid before tampering: {good}; after tampering with a stored record: {chain.verify()}")
     rec_blocks = [b for b in chain.blocks if b.metadata.get("kind") == "records"]
-    return dict(bytes_per_record=sum(b.nbytes() for b in rec_blocks) / n_patients, n_blocks=len(chain.blocks) - 1)
+    bytes_per_record = sum(b.nbytes() for b in rec_blocks) / n_patients     # measured BEFORE the tamper demo shrinks one record
+    good = chain.verify()
+    target = rec_blocks[0]                                                  # tamper with a stored patient record
+    target.ciphertexts = [b"tampered"] + target.ciphertexts[1:]
+    print(f"Chain valid before tampering: {good}; after tampering with a stored record: {chain.verify()}")
+    return dict(bytes_per_record=bytes_per_record, n_blocks=len(chain.blocks) - 1)
 
 
 def run(PIPE, rsa_r, ky_r, g):
@@ -152,7 +159,8 @@ def run(PIPE, rsa_r, ky_r, g):
     e_rsa, e_ky, e_pr = CFG["E_CRYPTO_UJ"], uj_per_ms * ky_r["enc"].mean(), uj_per_ms * RESULTS["proof_gen_ms"]
     m_pbft, m_raft = g("PBFT", CFG["ENERGY_N"], "msgs") / CFG["BLOCK_SIZE"], g("Raft", CFG["ENERGY_N"], "msgs") / CFG["BLOCK_SIZE"]
     fr_e = int(CFG["ENERGY_FAULT_RATE"] * 100)
-    re_base, re_prop = PIPE.loc[fr_e, "baseline_retx_per_group"], PIPE.loc[fr_e, "retx_per_group"]
+    re_base = GROUPS_PER_TX * PIPE.loc[fr_e, "baseline_retx_per_group"]   # n_re is per TRANSACTION (Eq 13), and one transaction
+    re_prop = GROUPS_PER_TX * PIPE.loc[fr_e, "retx_per_group"]            # carries GROUPS_PER_TX reading groups
     energy = pd.DataFrame({"Baseline (RSA + PBFT, no correction)": [e_rsa, 0.0, m_pbft * CFG["E_MSG_UJ"], re_base * CFG["E_MSG_UJ"]],
                            "Proposed (Kyber-inspired + proof + Raft + Fig 2 pipeline)": [e_ky, e_pr, m_raft * CFG["E_MSG_UJ"], re_prop * CFG["E_MSG_UJ"]]},
                           index=["encryption", "proof generation", "consensus messages", "retransmissions"]).T
