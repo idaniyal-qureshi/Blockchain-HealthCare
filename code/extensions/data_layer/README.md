@@ -30,7 +30,10 @@ window table plus the detected beat times, about 1.7 MB per participant. Extract
 | `wildppg.py` | Loads a participant, turns raw ECG/PPG into one heart rate per 8-s window, caches the table as CSV |
 | `fetch_wildppg.py` | Download -> extract -> check -> delete, one participant at a time (resumable; `--list`, `--only <id>`) |
 | `run_wildppg.py` | Runs the paper's methods (base functions) on the 4 real sensors, grades them against the ECG, writes figures and `summary.md` |
-| `../../v2_components/tests/test_wildppg.py`, `test_run_wildppg.py` | Tests; run in CI without the data or NeuroKit2 (beat-detection tests skip themselves) |
+| `fig2_wildppg.py` | The paper's full sensor experiment on real readings: injected faults (dropouts, ±15/±25 spoofs, outside attacker), HMAC sensor authentication, Algorithm 1/2, retry if failed, quarantine, fault-rate sweep (cf. Figs 10-11); edge records for the next layers |
+| `ac_wildppg.py` | The real edge records behind the paper's access control: token check (Alg 3 + Alg 4) and policy check (Eqs 8-10) before any record is released |
+| `main_wildppg.py` | Runs the system on real data as far as it is wired: sensor layer -> edge records -> access control (`output/wildppg_system/`) |
+| `../../v2_components/tests/test_wildppg.py`, `test_run_wildppg.py`, `test_fetch_wildppg.py`, `test_wildppg_system.py` | Tests; run in CI without the data or NeuroKit2 (beat-detection tests skip themselves) |
 
 ## Method in short
 
@@ -56,6 +59,15 @@ python code/extensions/data_layer/fetch_wildppg.py            # all participants
 python code/extensions/data_layer/run_wildppg.py $(for f in code/extensions/data_layer/data/wildppg/*_charlton.csv; do echo --from-csv $f; done)
 python code/extensions/data_layer/run_wildppg.py --from-csv code/extensions/data_layer/data/wildppg/WildPPG_Part_an0_ppg_g_w8_charlton.csv
 ```
+
+The system path (sensor layer with the paper's fault injection, then access control; about 7 minutes):
+
+```bash
+python code/extensions/data_layer/main_wildppg.py
+```
+
+Encryption and blockchain are not wired to the real data yet: the access-controlled records are held in plaintext at the gateway, under
+pseudonyms.
 
 Outputs go to `output/wildppg/`: per participant `windows.csv`, `metrics.csv` and four figures, plus `summary.md`.
 
