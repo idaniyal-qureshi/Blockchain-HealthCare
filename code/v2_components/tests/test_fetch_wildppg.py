@@ -19,6 +19,8 @@ LISTING = """<?xml version="1.0"?>
 @pytest.fixture(autouse=True)
 def _tmp_log(tmp_path, monkeypatch):
     monkeypatch.setattr(F, "LOG", tmp_path / "fetch_log.txt")       # never write to the real log
+    # the fake downloads are a few bytes: the result must not depend on how full this machine's disk is
+    monkeypatch.setattr(F.shutil, "disk_usage", lambda p: type("U", (), {"free": 2 ** 40})())
 
 def _fake_extract(n_win=4000, ecg_frac=0.9, n_samples=None):
     """Replacement for wildppg.extract_windows that writes a plausible CSV + beat file next to the .mat."""

@@ -32,6 +32,7 @@ window table plus the detected beat times, about 1.7 MB per participant. Extract
 | `run_wildppg.py` | Runs the paper's methods (base functions) on the 4 real sensors, grades them against the ECG, writes figures and `summary.md` |
 | `fig2_wildppg.py` | The paper's full sensor experiment on real readings: injected faults (dropouts, ±15/±25 spoofs, outside attacker), HMAC sensor authentication, Algorithm 1/2, retry if failed, quarantine, fault-rate sweep (cf. Figs 10-11); edge records for the next layers |
 | `ac_wildppg.py` | The real edge records behind the paper's access control: token check (Alg 3 + Alg 4) and policy check (Eqs 8-10) before any record is released |
+| `storage.py` | Where encrypted records live: off-chain object storage (local folder or Amazon S3), returning a small receipt (key, SHA-256, version) for the ledger; every read is checked against its receipt |
 | `main_wildppg.py` | Runs the system on real data as far as it is wired: sensor layer -> edge records -> access control (`output/wildppg_system/`) |
 | `../../v2_components/tests/test_wildppg.py`, `test_run_wildppg.py`, `test_fetch_wildppg.py`, `test_wildppg_system.py` | Tests; run in CI without the data or NeuroKit2 (beat-detection tests skip themselves) |
 
@@ -78,3 +79,54 @@ Outputs go to `output/wildppg/`: per participant `windows.csv`, `metrics.csv` an
 - The ECG reference approximates, but is not identical to, the authors' cleaned reference.
 - ±1 bpm is very strict for optical sensors, so ±5 bpm and MAE are reported too.
 - The base's Kalman and ε settings were tuned for the simulation's tiny noise and are deliberately left unchanged.
+
+## Encrypted-record storage (Amazon S3)
+
+The ciphertext is kept **off-chain** in object storage. The ledger would hold only a receipt per record: the object key, its SHA-256
+and the S3 version, about 100 bytes. Keys are content-addressed (`records/<scheme label>/<sha256>`, e.g. `records/kyber-mock-768/...`), so they carry no patient id. On every
+read the object is checked against its receipt, and a changed or swapped object raises `IntegrityError`. Decryption keys never go to
+AWS. This module stores bytes as given and does not change the encryption or blockchain layer.
+
+**One-time setup** (regular AWS account):
+
+1. Install the AWS SDK: `pip install boto3`.
+2. Create credentials for a dedicated IAM user (not the root account) and store them with `aws configure`. They live in
+   `~/.aws/credentials`, never in this repository. Give the user access to this bucket only:
+
+   ```json
+   {"Version": "2012-10-17", "Statement": [
+     {"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject", "s3:GetObjectVersion", "s3:ListBucket",
+                                    "s3:PutObjectRetention"],
+      "Resource": ["arn:aws:s3:::BUCKET", "arn:aws:s3:::BUCKET/*"]}]}
+   ```
+
+   Bucket creation needs more rights (`s3:CreateBucket`, `s3:PutBucket*`, `s3:PutBucketObjectLockConfiguration`): do it once as an
+   admin, or add them temporarily.
+3. Create the bucket. Bucket names are global, so pick a unique one. `ap-south-1` (Mumbai) is the nearest region to Pakistan that is
+   enabled by default; `me-central-1` (UAE) must first be enabled in the account settings.
+
+   ```bash
+   python code/extensions/data_layer/storage.py create-bucket --bucket NAME --region ap-south-1 --lock-days 30
+   ```
+
+   The bucket is private (all public access blocked), versioned, encrypted at rest (SSE-S3), and has Object Lock switched on.
+   `--lock-days` sets a default retention in GOVERNANCE mode: objects cannot be deleted or overwritten for that many days, except by
+   an admin with the bypass permission. Omit it for no default retention. COMPLIANCE mode (not lifted by anyone, root included) is
+   deliberately not the default.
+
+**Use:**
+
+```bash
+# encryption.py writes ciphertext_store.csv (code/v2_components/output/)
+python code/extensions/data_layer/storage.py upload-csv --csv code/v2_components/output/ciphertext_store.csv --out receipts.json --bucket NAME
+python code/extensions/data_layer/storage.py verify --receipts receipts.json --bucket NAME
+```
+
+Use `--local DIR` instead of `--bucket` to keep everything on disk.
+
+**Cost:** the base's 10 patients × 200 records is a few MB, which costs a fraction of a cent per month in S3. A retention lock keeps
+objects (and their storage charge) until it expires, so use short `--lock-days` values for experiments.
+
+**Tests** (`tests/test_storage.py`) run against moto's fake S3, so they need no AWS account. They skip when `boto3`/`moto` are not
+installed (as in CI); the local-backend tests always run.
+
