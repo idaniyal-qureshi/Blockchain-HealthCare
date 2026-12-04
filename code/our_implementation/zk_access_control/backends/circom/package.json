@@ -1,0 +1,9 @@
+{
+  "name": "zkac-circom-backend",
+  "private": true,
+  "description": "circom + snarkjs backend for the ZK access-control prototype",
+  "dependencies": {
+    "circomlib": "2.0.5",
+    "snarkjs": "0.7.6"
+  }
+}
