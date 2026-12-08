@@ -1,0 +1,31 @@
+{
+  "timestamp_utc": "2026-12-08T18:22:19+00:00",
+  "python": "3.14.7",
+  "platform": "Linux-7.1.5+kali-amd64-x86_64-with-glibc2.43",
+  "cpu_model": "12th Gen Intel(R) Core(TM) i5-12450HX",
+  "cpu_count": 12,
+  "cpu_governor": "performance",
+  "pycryptodome": "4.7.0",
+  "numpy": "2.5.5",
+  "seed": 42,
+  "git_commit": "9c85aa9",
+  "pqc": {
+    "liboqs": "0.16.0",
+    "liboqs-python": "0.16.0.2",
+    "ML-KEM-512": {
+      "nist_level": 1,
+      "ind_cca": true,
+      "spec": "FIPS203"
+    },
+    "ML-KEM-768": {
+      "nist_level": 3,
+      "ind_cca": true,
+      "spec": "FIPS203"
+    },
+    "ML-KEM-1024": {
+      "nist_level": 5,
+      "ind_cca": true,
+      "spec": "FIPS203"
+    }
+  }
+}
